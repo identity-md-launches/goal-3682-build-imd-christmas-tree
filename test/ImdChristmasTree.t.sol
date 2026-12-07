@@ -5,6 +5,16 @@ import {Test} from "forge-std/Test.sol";
 import {ImdChristmasTree} from "../src/ImdChristmasTree.sol";
 
 contract RejectingReceiver {
+    bool public accepting;
+
+    function allowPayments() external {
+        accepting = true;
+    }
+
+    receive() external payable {
+        require(accepting);
+    }
+
     function buy(ImdChristmasTree tree) external payable {
         tree.buy{value: msg.value}(50, 1, 0, "", address(0));
     }
@@ -16,7 +26,7 @@ contract RejectingReceiver {
 
 contract ImdChristmasTreeTest is Test {
     ImdChristmasTree tree;
-    address founder = makeAddr("founder");
+    address constant founder = 0x48E4E74fE1d0c14404cEB57B9fec5b21329C6ec9;
     address judge = makeAddr("judge");
     address alice = makeAddr("alice");
     address bob = makeAddr("bob");
@@ -32,7 +42,7 @@ contract ImdChristmasTreeTest is Test {
         vm.deal(carol, 100 ether);
     }
 
-    function configure(ImdChristmasTree.FailureRule rule) internal {
+    function configure() internal {
         uint16[10] memory shares;
         for (uint256 i; i < 10; i++) {
             shares[i] = 1000;
@@ -42,13 +52,14 @@ contract ImdChristmasTreeTest is Test {
         tree.setJudge(judge);
         tree.setWinnerSharesBps(shares);
         tree.setSettlementWindow(WINDOW);
-        tree.setFailureRule(rule);
+        tree.setFailureRule(ImdChristmasTree.FailureRule.RefundBuyers);
+        tree.setJudgingPolicy(sha256("test rules"), "");
         tree.setSlotData(1, sha256("test slots"));
         vm.stopPrank();
     }
 
-    function launch(ImdChristmasTree.FailureRule rule) internal {
-        configure(rule);
+    function launch() internal {
+        configure();
         vm.prank(founder);
         tree.launch();
     }
@@ -83,7 +94,7 @@ contract ImdChristmasTreeTest is Test {
         vm.expectRevert(ImdChristmasTree.NotOpen.selector);
         tree.submitWish("early");
 
-        configure(ImdChristmasTree.FailureRule.RefundBuyers);
+        configure();
         vm.startPrank(founder);
         vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
         tree.setDeadline(block.timestamp);
@@ -93,6 +104,11 @@ contract ImdChristmasTreeTest is Test {
         tree.setSettlementWindow(0);
         vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
         tree.setSlotData(0, bytes32(0));
+        vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
+        tree.setJudgingPolicy(bytes32(0), "test URI");
+        vm.expectRevert(ImdChristmasTree.UnsupportedFailureRule.selector);
+        tree.setFailureRule(ImdChristmasTree.FailureRule.KeepOpen);
+        tree.setJudgingPolicy(sha256("test published rules"), "ipfs://test");
         uint16[10] memory invalid;
         vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
         tree.setWinnerSharesBps(invalid);
@@ -111,29 +127,19 @@ contract ImdChristmasTreeTest is Test {
         tree.setFailureRule(ImdChristmasTree.FailureRule.KeepOpen);
         vm.expectRevert(ImdChristmasTree.Frozen.selector);
         tree.setSlotData(2, sha256("new"));
+        vm.expectRevert(ImdChristmasTree.Frozen.selector);
+        tree.setJudgingPolicy(sha256("new"), "");
         vm.stopPrank();
         (uint16 version, bytes32 digest) = tree.slotData();
         assertEq(version, 1);
         assertEq(digest, sha256("test slots"));
         assertEq(tree.settlementEnd(), end + WINDOW);
-    }
-
-    function testMissingFailureRule() public {
-        uint16[10] memory shares;
-        shares[0] = 10000;
-        vm.startPrank(founder);
-        tree.setDeadline(end);
-        tree.setJudge(judge);
-        tree.setWinnerSharesBps(shares);
-        tree.setSettlementWindow(WINDOW);
-        tree.setSlotData(1, sha256("test"));
-        vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
-        tree.launch();
-        vm.stopPrank();
+        assertEq(tree.judgingPolicySha256(), sha256("test published rules"));
+        assertEq(tree.judgingPolicyURI(), "ipfs://test");
     }
 
     function testPricesAndSlotValidation() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         uint256[7] memory expected =
             [uint256(0.001 ether), 0.002 ether, 0.003 ether, 0.005 ether, 0.008 ether, 0.012 ether, 0.02 ether];
         uint256[7] memory actual = tree.prices();
@@ -142,9 +148,21 @@ contract ImdChristmasTreeTest is Test {
             buy(alice, i, i + 1, "", address(0));
         }
         buy(bob, 9999, 1, "", alice);
-        vm.startPrank(bob);
+        uint256 balanceBefore = carol.balance;
+        uint256 treasuryBefore = tree.treasury();
+        uint256 creditsBefore = tree.totalClaimable();
+        vm.prank(carol);
         vm.expectRevert(ImdChristmasTree.SlotTaken.selector);
-        tree.buy{value: 0.001 ether}(9999, 1, 0, "", alice);
+        tree.buy{value: 0.001 ether}(9999, 1, 0, "losing wish", bob);
+        assertEq(carol.balance, balanceBefore);
+        assertEq(tree.treasury(), treasuryBefore);
+        assertEq(tree.totalClaimable(), creditsBefore);
+        assertEq(tree.treasuryContribution(carol), 0);
+        assertEq(tree.slotsOf(carol).length, 0);
+        assertFalse(tree.hasWish(carol));
+        (address winner,,,,) = tree.ornaments(9999);
+        assertEq(winner, bob);
+        vm.startPrank(bob);
         vm.expectRevert(ImdChristmasTree.InvalidSlot.selector);
         tree.buy{value: 0.001 ether}(10000, 1, 0, "", alice);
         vm.expectRevert(ImdChristmasTree.InvalidKind.selector);
@@ -161,7 +179,7 @@ contract ImdChristmasTreeTest is Test {
     }
 
     function testSplitsAndClaims() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         buy(alice, 1, 1, "", bob); // not yet an owner
         buy(bob, 2, 1, "", alice);
         buy(carol, 3, 1, "", bob);
@@ -186,7 +204,7 @@ contract ImdChristmasTreeTest is Test {
     }
 
     function testOwnershipAndFeeIsolation() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         buy(alice, 1, 1, "", address(0));
         vm.prank(founder);
         tree.transferOwnership(carol);
@@ -199,9 +217,13 @@ contract ImdChristmasTreeTest is Test {
         assertEq(tree.owner(), carol);
         assertEq(tree.pendingOwner(), address(0));
         buy(bob, 2, 1, "", alice);
-        assertEq(tree.claimable(founder), 0.00015 ether);
-        assertEq(tree.claimable(carol), 0.00015 ether);
+        assertEq(tree.feeBeneficiary(), founder);
+        assertEq(tree.claimable(founder), 0.0003 ether);
+        assertEq(tree.claimable(carol), 0);
         vm.prank(carol);
+        vm.expectRevert(ImdChristmasTree.NothingToClaim.selector);
+        tree.claim();
+        vm.prank(founder);
         tree.claim();
         assertEq(tree.treasury(), 0.00145 ether);
         assertEq(tree.claimable(alice), 0.00025 ether);
@@ -209,7 +231,7 @@ contract ImdChristmasTreeTest is Test {
     }
 
     function testWishesAndPages() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         vm.prank(alice);
         tree.submitWish("first free");
         buy(alice, 9999, 1, "later", address(0));
@@ -258,7 +280,7 @@ contract ImdChristmasTreeTest is Test {
     }
 
     function testSettlement() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         uint256[10] memory ids = entries();
         buy(alice, 1, 1, "", address(0));
         vm.prank(judge);
@@ -303,7 +325,7 @@ contract ImdChristmasTreeTest is Test {
     }
 
     function testRefundWindow() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         uint256[10] memory ids = entries();
         buy(alice, 1, 1, "", address(0));
         buy(bob, 2, 2, "", alice);
@@ -337,36 +359,62 @@ contract ImdChristmasTreeTest is Test {
         accounting();
     }
 
-    function testKeepOpenLateSettlement() public {
-        launch(ImdChristmasTree.FailureRule.KeepOpen);
-        uint256[10] memory ids = entries();
-        buy(alice, 1, 1, "", address(0));
-        vm.warp(end + WINDOW + 1);
+    function testUnsupportedPolicyDoesNotConfigureLaunch() public {
+        vm.prank(founder);
+        vm.expectRevert(ImdChristmasTree.UnsupportedFailureRule.selector);
+        tree.setFailureRule(ImdChristmasTree.FailureRule.KeepOpen);
+        assertFalse(tree.failureRuleConfigured());
+    }
+
+    function testNineEntriesUnlockExactRefundsAtDeadline() public {
+        launch();
+        buy(alice, 1, 1, "paid wish", address(0));
+        buy(bob, 2, 2, "", alice);
+        for (uint160 i; i < 8; ++i) {
+            vm.prank(address(100 + i));
+            tree.submitWish("free wish");
+        }
+        assertEq(tree.wishCount(), 9);
+        vm.warp(end - 1);
         assertFalse(tree.refundsAvailable());
-        vm.prank(judge);
-        tree.settle(ids);
+        vm.warp(end);
+        assertTrue(tree.refundsAvailable());
+        vm.prank(alice);
+        tree.refund();
+        assertEq(tree.claimable(alice), 0.00135 ether);
+        vm.prank(bob);
+        tree.refund();
+        assertEq(tree.claimable(bob), 0.0012 ether);
         assertEq(tree.treasury(), 0);
+        assertEq(tree.claimable(founder), 0.00045 ether);
         accounting();
     }
 
-    function testFewerThanTenRefundEitherRule() public {
-        for (uint256 rule; rule < 2; rule++) {
-            tree = new ImdChristmasTree(founder);
-            end = block.timestamp + 1 days;
-            launch(ImdChristmasTree.FailureRule(rule));
-            buy(alice, 1, 1, "one wish", address(0));
-            vm.warp(end);
-            assertTrue(tree.refundsAvailable());
-            vm.prank(alice);
-            tree.refund();
-            assertEq(tree.treasury(), 0);
-            assertEq(tree.claimable(alice), 0.00085 ether);
-            accounting();
+    function testPaidAndFreeEntriesReceiveSameShares() public {
+        launch();
+        buy(alice, 1, 1, "paid", address(0));
+        buy(alice, 2, 2, "also paid", address(0));
+        vm.prank(bob);
+        tree.submitWish("free");
+        uint256[10] memory ids;
+        ids[1] = 1;
+        for (uint160 i = 2; i < 10; ++i) {
+            vm.prank(address(100 + i));
+            tree.submitWish("other free");
+            ids[i] = i;
         }
+        assertEq(tree.wishCount(), 10);
+        uint256 share = tree.treasury() / 10;
+        vm.warp(end + WINDOW - 1);
+        vm.prank(judge);
+        tree.settle(ids);
+        assertEq(tree.claimable(alice), share);
+        assertEq(tree.claimable(bob), share);
+        accounting();
     }
 
     function testRejectedDeliveryPreservesBalance() public {
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         RejectingReceiver receiver = new RejectingReceiver();
         vm.deal(address(this), 1 ether);
         receiver.buy{value: 0.001 ether}(tree);
@@ -375,11 +423,17 @@ contract ImdChristmasTreeTest is Test {
         vm.expectRevert(ImdChristmasTree.TransferFailed.selector);
         receiver.claim(tree);
         assertEq(tree.claimable(address(receiver)), 0.00025 ether);
+        assertEq(address(receiver).balance, 0);
+        accounting();
+        receiver.allowPayments();
+        receiver.claim(tree);
+        assertEq(tree.claimable(address(receiver)), 0);
+        assertEq(address(receiver).balance, 0.00025 ether);
         accounting();
     }
 
     function testUnequalSharesWithZeroShares() public {
-        configure(ImdChristmasTree.FailureRule.KeepOpen);
+        configure();
         uint16[10] memory shares;
         shares[0] = 3333;
         shares[7] = 6667;
@@ -399,8 +453,24 @@ contract ImdChristmasTreeTest is Test {
         accounting();
     }
 
+    function testExpiredConfigurationAndSettlementEndOverflow() public {
+        configure();
+        vm.startPrank(founder);
+        vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
+        tree.setDeadline(type(uint256).max);
+        vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
+        tree.setSettlementWindow(type(uint256).max);
+        vm.warp(end);
+        vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
+        tree.launch();
+        tree.setDeadline(end + 1);
+        tree.launch();
+        vm.stopPrank();
+        assertTrue(tree.launched());
+    }
+
     function testEachRequiredSetting() public {
-        for (uint256 omitted; omitted < 6; omitted++) {
+        for (uint256 omitted; omitted < 7; omitted++) {
             tree = new ImdChristmasTree(founder);
             uint16[10] memory shares;
             shares[0] = 10000;
@@ -411,6 +481,7 @@ contract ImdChristmasTreeTest is Test {
             if (omitted != 3) tree.setSettlementWindow(WINDOW);
             if (omitted != 4) tree.setFailureRule(ImdChristmasTree.FailureRule.RefundBuyers);
             if (omitted != 5) tree.setSlotData(1, sha256("test"));
+            if (omitted != 6) tree.setJudgingPolicy(sha256("test rules"), "");
             vm.expectRevert(ImdChristmasTree.InvalidConfiguration.selector);
             tree.launch();
             vm.stopPrank();
@@ -421,7 +492,7 @@ contract ImdChristmasTreeTest is Test {
         first = uint8(bound(first, 1, 7));
         second = uint8(bound(second, 1, 7));
         slot = uint16(bound(slot, 0, 9998));
-        launch(ImdChristmasTree.FailureRule.RefundBuyers);
+        launch();
         buy(alice, slot, first, "", address(0));
         buy(bob, slot + 1, second, "", alice);
         uint256 a = tree.price(first);

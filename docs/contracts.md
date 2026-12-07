@@ -13,32 +13,42 @@ https://github.com/foundry-rs/forge-std/tree/v1.9.7).
 No OpenZeppelin or npm dependencies are needed.
 
 ```sh
-forge build
-forge test
-forge inspect src/ImdChristmasTree.sol:ImdChristmasTree abi --json
+forge build --offline
+forge test --offline
+forge inspect src/ImdChristmasTree.sol:ImdChristmasTree abi --json --offline
 ```
+
+The offline commands require an installed Solidity 0.8.30 compiler. A local
+binary can be passed to each command with `--use /path/to/solc-0.8.30`.
 
 ## Owner checklist (before launch)
 
 1. Deploy on Sepolia and validate integration before mainnet. Constructor
    `initialOwner` must be
    `0x48E4E74fE1d0c14404cEB57B9fec5b21329C6ec9` for the intended deployment.
-   Verify the deployed bytecode, constructor and owner on the chain explorer.
-   No deployment has been performed by this item.
-2. Publish the judging criteria, entry deadline in UTC, payout shares, failure policy
-   and settlement window. Obtain the actual choices from the owner; none are
-   preconfigured. Free entries and purchase entries are equally eligible.
+   Verify the deployed bytecode, constructor, `owner()` and immutable
+   `feeBeneficiary()` on the chain explorer.
+2. Obtain owner approval for the judging criteria, UTC entry deadline, judging
+   authority, payout shares, settlement window and exact failure and refund terms
+   below. Publish these terms together and commit the SHA-256 digest of their
+   exact bytes with `setJudgingPolicy`. The URI argument is optional and can be
+   an empty string. Verify the published bytes against `judgingPolicySha256()`
+   even when reading them from the URI. The chain stores the commitment and
+   cannot verify publication or enforce offchain judging criteria. Free and paid
+   entries are equally eligible.
 3. Set the future Unix timestamp with `setDeadline`, actual judging authority
    with `setJudge`, ten positional basis-point shares with
    `setWinnerSharesBps`, and positive window duration in seconds with
-   `setSettlementWindow`. Set `setFailureRule` explicitly (even enum value 0).
-   Shares must sum to 10,000; a zero share is permitted.
+   `setSettlementWindow`. Acknowledge the published refund terms with
+   `setFailureRule(0)` once the owner has approved them. Shares must sum to
+   10,000. A zero share is permitted.
 4. Publish immutable versioned slot data with all 10,000 positions and rotations;
    compute SHA-256 of the exact distributed bytes and set its nonzero version
    and digest using `setSlotData`. Check frontend bytes against this digest.
 5. Read the configuration back, verify it matches the published rules, and
-   call `launch()` from the owner. Settings cannot change after launch.
-   Never launch on a test configuration or a placeholder judge or digest.
+   call `launch()` from the owner. All economic settings, including both
+   commitments and the optional judging policy URI, freeze at launch. Use
+   actual owner-approved settings on the intended chain.
 6. After the deadline, export wish IDs and text for the supported Swarm or
    explicitly manual judging workflow. Review ten distinct result IDs and
    their payout order, then have the frozen judge call `settle`.
@@ -55,33 +65,51 @@ Gas is extra. The topper is not a purchasable kind.
 
 A valid direct referrer already owns at least one ornament, is nonzero, and
 is not the buyer. Valid splits: 25% referral, 60% treasury, 10% founder,
-5% operations. Invalid referral: 85% treasury, 15% owner. Both owner portions
-are combined into one pull balance for the owner at purchase time. Ownership
-transfers do not transfer accrued balances or change frozen configuration.
+5% operations. An invalid or absent referral sends 85% to the treasury and
+15% to the immutable fee beneficiary. Both fee portions accrue to the
+constructor's initial owner. Administrative transfers preserve the recipient
+for future fees and every account's existing credit.
 There are no multilevel rewards. Each purchase records its exact treasury
 contribution. All prices divide evenly by 100.
 
-Sale and wish entry interval: launched and block timestamp strictly less than
-deadline. Settlement starts at deadline (inclusive). With RefundBuyers (0),
-settlement ends at deadline + window (exclusive), and refunds start then
-(inclusive); with KeepOpen (1), the judge may settle indefinitely.
-**If fewer than ten wishes exist at the deadline, refunds become available
-immediately under either rule**, since no new eligible wishes can be added.
-This resolves the required no-lock condition without selecting a substitute judge
-or winners. In every refund case, each buyer can credit only its own gift
-contribution, not fees or referral amounts. Refunds and settlement exclude one
-another. No owner can withdraw participant liabilities.
+Sales and entries close at the deadline. The only supported policy is
+`RefundBuyers` (0). The owner explicitly selects the complete policy before launch.
+
+| State after sales close | Settlement | Refunds |
+|---|---|---|
+| Fewer than ten recorded entries | Unavailable | Open at the deadline |
+| At least ten recorded entries, before settlement end | Judge may submit ten distinct existing wish IDs | Unavailable |
+| At least ten recorded entries and unsettled at settlement end | Closed | Open at settlement end |
+| Settled successfully | Final | Unavailable |
+
+Settlement can start at the deadline. Settlement end is deadline plus the
+configured window. The upper boundary is exclusive for settlement and inclusive
+for refunds. If offchain review finds fewer than ten qualifying wishes among ten
+or more recorded entries, the judge does not settle and the timeout branch
+opens refunds. The same branch covers judge inactivity and failed submissions.
+
+Each refund credits the buyer's original gift contribution in wei, summed
+across purchases. This is 60% of each purchase with a valid referral and 85%
+otherwise. Founder, operations and referral credits remain payable to their
+recipients. Refunds and settlement are mutually exclusive. Anyone claiming a
+refund or a pull balance acts only on their own account.
+
+The legacy `KeepOpen` enum value (1) is rejected at configuration because
+indefinite settlement can strand the pool when judging cannot finish. Full-price
+refunds and settlements with fewer than ten IDs are unsupported. The owner
+must approve the supported terms before launch.
 
 Settlement assigns shares by array order; each winner gets the floor of its
 share, with any residual wei assigned to the last strictly positive share.
 The seven fixed prices currently make even basis-point division exact.
-The judge can settle only once. KeepOpen with at least ten entries intentionally
-depends on the judge eventually settling; no owner override is provided.
+The judge can settle only once.
 
 Ordinary contract balance equals treasury + totalClaimable. All credited
 amounts may be claimed independently, including during sales. External ETH
-delivery uses checks-effects-interactions and a reentrancy guard. A failed
-delivery reverts, preserving credit. There is no receive/fallback function.
+delivery debits credit before calling the recipient. While delivery is in
+progress, the contract blocks every state-changing entry point and allows reads.
+A failed delivery reverts, preserving credit for retry. There is no
+receive/fallback function or administrative withdrawal.
 ETH forcibly sent by EVM mechanisms outside normal calls is not revenue or
 participant liability; such surplus is not withdrawable.
 
@@ -89,14 +117,15 @@ participant liability; such surplus is not withdrawable.
 
 | Function | Meaning |
 |---|---|
-| constructor(address initialOwner) | Initialize nonzero owner. |
+| constructor(address initialOwner) | Initialize the nonzero administrator and immutable fee beneficiary. |
 | transferOwnership(address nextOwner) | Owner nominates nonzero successor; may replace nomination. |
 | acceptOwnership() | Only pending successor accepts; clears pending owner. |
 | setDeadline(uint256) | Owner before launch; future timestamp. |
 | setJudge(address) | Owner before launch; nonzero judge. |
 | setWinnerSharesBps(uint16[10]) | Owner before launch; sum exactly 10000. |
 | setSettlementWindow(uint256) | Owner before launch; positive seconds, no overflow of deadline + window. |
-| setFailureRule(uint8) | Owner before launch; 0 RefundBuyers, 1 KeepOpen. |
+| setFailureRule(uint8) | Owner before launch. Select 0 RefundBuyers. Legacy value 1 reverts. |
+| setJudgingPolicy(bytes32,string) | Owner before launch. Nonzero SHA-256 of exact published criteria and terms, with optional URI. |
 | setSlotData(uint16,bytes32) | Owner before launch; nonzero version and SHA-256 digest. |
 | launch() | Owner; all required valid settings; irreversible. |
 | buy(uint16 slot,uint8 kind,uint24 color,string wish,address referrer) | Payable, exact listed price; slot 0–9999 unoccupied; RGB integer color; optional wish at most 280 bytes. |
@@ -117,10 +146,12 @@ characters; frontend should use UTF-8 byte length.
 | SLOT_COUNT() | 10000. |
 | MAX_WISH_BYTES() | 280. |
 | owner(), pendingOwner() | Current administrator and nominated successor. |
+| feeBeneficiary() | Immutable founder and operations recipient copied from constructor. |
 | deadline(), judge() | Deadline timestamp and frozen settlement signer. |
 | winnerSharesBps(uint256 index) | Share at index 0–9. |
 | settlementWindow(), settlementEnd() | Window seconds and deadline + window. |
-| failureRule(), failureRuleConfigured() | Rule enum and explicit-set flag. |
+| failureRule(), failureRuleConfigured() | Rule enum and explicit-set flag. The flag distinguishes selection from the default enum value. |
+| judgingPolicySha256(), judgingPolicyURI() | Published criteria and policy commitment and optional location. |
 | slotData(), slotDataVersion(), slotDataSha256() | Version/digest pair or individual fields. |
 | launched() | Whether launch occurred. |
 | outcome() | 0 Pending, 1 Settled, 2 Refunding (set on first successful refund). |
@@ -154,7 +185,8 @@ state, not pending transactions as completed purchases.
 | JudgeSet(judge) | Judge configured. |
 | WinnerSharesSet(shares) | Ten payout shares configured. |
 | SettlementWindowSet(window) | Window configured. |
-| FailureRuleSet(rule) | Rule configured. |
+| FailureRuleSet(rule) | Rule explicitly configured. |
+| JudgingPolicySet(digest,uri) | Published criteria and policy commitment configured. |
 | SlotDataSet(version,digest) | Position-data version/digest configured. |
 | Launched() | Launch succeeds. |
 | OrnamentBought(slot,buyer,kind,color,wish,referrer) | Purchase succeeds; referrer is effective recipient or zero. |
@@ -174,6 +206,7 @@ All are parameterless.
 | InvalidAddress | Zero constructor owner or successor. |
 | Frozen | Attempt to launch again or change launch settings afterward. |
 | InvalidConfiguration | Missing or invalid required launch setting. |
+| UnsupportedFailureRule | Legacy indefinite settlement policy was selected. |
 | NotOpen | Sales or wishes outside launch-to-deadline interval. |
 | InvalidSlot | Slot exceeds 9999. |
 | SlotTaken | Slot already sold. |
@@ -188,7 +221,7 @@ All are parameterless.
 | RefundUnavailable | Frozen policy does not permit refund at this time. |
 | NothingToClaim | No pull credit or no remaining gift contribution. |
 | TransferFailed | ETH receiver rejected payment; balance preserved. |
-| Reentrant | Nested claim blocked. |
+| Reentrant | Mutating call attempted during claim delivery. |
 
 Malformed ABI inputs (including enum values outside the defined range) can also
 revert at the Solidity ABI decoder, rather than using custom errors.
@@ -199,4 +232,4 @@ Local Foundry tests use synthetic addresses and settings only. No real funds,
 live deployment, live RPC calls, hosting, frontend or judging results are
 claimed. Sepolia end-to-end deployment, explorer verification, actual owner
 configuration, published criteria/slot data and frontend integration remain
-for later items. Local tests are not an independent security audit.
+for deployment. See [release readiness](release-readiness.md) for the local results and launch gate.

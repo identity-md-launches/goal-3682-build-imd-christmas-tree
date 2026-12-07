@@ -4,7 +4,9 @@ pragma solidity 0.8.30;
 /// @notice Shared Christmas tree; all monetary obligations are pull balances.
 contract ImdChristmasTree {
     enum FailureRule {
+        // Refund the exact gift contribution at entry shortfall or settlement timeout.
         RefundBuyers,
+        // Reserved legacy value. An indefinite settlement window is unsupported.
         KeepOpen
     }
     enum Outcome {
@@ -30,6 +32,7 @@ contract ImdChristmasTree {
     error InvalidAddress();
     error Frozen();
     error InvalidConfiguration();
+    error UnsupportedFailureRule();
     error NotOpen();
     error InvalidSlot();
     error SlotTaken();
@@ -53,6 +56,7 @@ contract ImdChristmasTree {
     event WinnerSharesSet(uint16[10] shares);
     event SettlementWindowSet(uint256 window);
     event FailureRuleSet(FailureRule rule);
+    event JudgingPolicySet(bytes32 indexed digest, string uri);
     event SlotDataSet(uint16 version, bytes32 digest);
     event Launched();
     event OrnamentBought(
@@ -67,6 +71,7 @@ contract ImdChristmasTree {
     uint16 public constant SLOT_COUNT = 10_000;
     uint256 public constant MAX_WISH_BYTES = 280;
 
+    address public immutable feeBeneficiary;
     address public owner;
     address public pendingOwner;
     uint256 public deadline;
@@ -75,6 +80,8 @@ contract ImdChristmasTree {
     uint256 public settlementWindow;
     FailureRule public failureRule;
     bool public failureRuleConfigured;
+    bytes32 public judgingPolicySha256;
+    string public judgingPolicyURI;
     uint16 public slotDataVersion;
     bytes32 public slotDataSha256;
     bool public launched;
@@ -89,10 +96,11 @@ contract ImdChristmasTree {
     mapping(address => uint16[]) private ownedSlots;
     uint16[] private soldSlots;
     Wish[] private wishes;
-    bool private entered;
+    bool private payingClaim;
 
     constructor(address initialOwner) {
         if (initialOwner == address(0)) revert InvalidAddress();
+        feeBeneficiary = initialOwner;
         owner = initialOwner;
         emit OwnershipTransferred(address(0), initialOwner);
     }
@@ -112,20 +120,18 @@ contract ImdChristmasTree {
         _;
     }
 
-    modifier nonReentrant() {
-        if (entered) revert Reentrant();
-        entered = true;
+    modifier outsideClaim() {
+        if (payingClaim) revert Reentrant();
         _;
-        entered = false;
     }
 
-    function transferOwnership(address nextOwner) external onlyOwner {
+    function transferOwnership(address nextOwner) external outsideClaim onlyOwner {
         if (nextOwner == address(0)) revert InvalidAddress();
         pendingOwner = nextOwner;
         emit OwnershipTransferStarted(owner, nextOwner);
     }
 
-    function acceptOwnership() external {
+    function acceptOwnership() external outsideClaim {
         if (msg.sender != pendingOwner) revert Unauthorized();
         address previous = owner;
         owner = msg.sender;
@@ -133,19 +139,19 @@ contract ImdChristmasTree {
         emit OwnershipTransferred(previous, msg.sender);
     }
 
-    function setDeadline(uint256 value) external onlyOwner beforeLaunch {
+    function setDeadline(uint256 value) external outsideClaim onlyOwner beforeLaunch {
         if (value <= block.timestamp || settlementWindow > type(uint256).max - value) revert InvalidConfiguration();
         deadline = value;
         emit DeadlineSet(value);
     }
 
-    function setJudge(address value) external onlyOwner beforeLaunch {
+    function setJudge(address value) external outsideClaim onlyOwner beforeLaunch {
         if (value == address(0)) revert InvalidConfiguration();
         judge = value;
         emit JudgeSet(value);
     }
 
-    function setWinnerSharesBps(uint16[10] calldata shares) external onlyOwner beforeLaunch {
+    function setWinnerSharesBps(uint16[10] calldata shares) external outsideClaim onlyOwner beforeLaunch {
         uint256 sum = 0;
         for (uint256 i; i < 10; ++i) {
             sum += shares[i];
@@ -155,19 +161,32 @@ contract ImdChristmasTree {
         emit WinnerSharesSet(shares);
     }
 
-    function setSettlementWindow(uint256 value) external onlyOwner beforeLaunch {
+    function setSettlementWindow(uint256 value) external outsideClaim onlyOwner beforeLaunch {
         if (value == 0 || value > type(uint256).max - deadline) revert InvalidConfiguration();
         settlementWindow = value;
         emit SettlementWindowSet(value);
     }
 
-    function setFailureRule(FailureRule value) external onlyOwner beforeLaunch {
+    /// @notice Select treasury refunds at the entry deadline if fewer than ten
+    /// entries exist, or at settlement timeout in all other unsettled cases.
+    /// Only the caller's original gift contribution (60% or 85% per purchase) is refundable.
+    function setFailureRule(FailureRule value) external outsideClaim onlyOwner beforeLaunch {
+        if (value != FailureRule.RefundBuyers) revert UnsupportedFailureRule();
         failureRule = value;
         failureRuleConfigured = true;
         emit FailureRuleSet(value);
     }
 
-    function setSlotData(uint16 version, bytes32 digest) external onlyOwner beforeLaunch {
+    /// @notice Commit to the exact published judging criteria and policy bytes via SHA-256.
+    /// @param uri Optional location of the published document. The digest is authoritative.
+    function setJudgingPolicy(bytes32 digest, string calldata uri) external outsideClaim onlyOwner beforeLaunch {
+        if (digest == bytes32(0)) revert InvalidConfiguration();
+        judgingPolicySha256 = digest;
+        judgingPolicyURI = uri;
+        emit JudgingPolicySet(digest, uri);
+    }
+
+    function setSlotData(uint16 version, bytes32 digest) external outsideClaim onlyOwner beforeLaunch {
         if (version == 0 || digest == bytes32(0)) revert InvalidConfiguration();
         slotDataVersion = version;
         slotDataSha256 = digest;
@@ -178,7 +197,7 @@ contract ImdChristmasTree {
         return (slotDataVersion, slotDataSha256);
     }
 
-    function launch() external onlyOwner beforeLaunch {
+    function launch() external outsideClaim onlyOwner beforeLaunch {
         uint256 sum = 0;
         for (uint256 i; i < 10; ++i) {
             sum += winnerSharesBps[i];
@@ -186,7 +205,7 @@ contract ImdChristmasTree {
         if (
             deadline <= block.timestamp || judge == address(0) || sum != 10_000 || settlementWindow == 0
                 || settlementWindow > type(uint256).max - deadline || !failureRuleConfigured || slotDataVersion == 0
-                || slotDataSha256 == bytes32(0)
+                || slotDataSha256 == bytes32(0) || judgingPolicySha256 == bytes32(0)
         ) {
             revert InvalidConfiguration();
         }
@@ -214,6 +233,7 @@ contract ImdChristmasTree {
     function buy(uint16 slot, uint8 kind, uint24 color, string calldata wish, address referrer)
         external
         payable
+        outsideClaim
         duringSales
     {
         if (slot >= SLOT_COUNT) revert InvalidSlot();
@@ -231,8 +251,8 @@ contract ImdChristmasTree {
             gift += referral;
             referrer = address(0);
         }
-        // Both fee portions accrue to the owner at purchase time.
-        _credit(owner, msg.value - gift - (valid ? referral : 0));
+        // Founder (10%) and operations (5%) share the immutable beneficiary.
+        _credit(feeBeneficiary, msg.value * 15 / 100);
         treasury += gift;
         treasuryContribution[msg.sender] += gift;
 
@@ -243,7 +263,7 @@ contract ImdChristmasTree {
         if (bytes(wish).length != 0 && !hasWish[msg.sender]) _submitWish(msg.sender, wish);
     }
 
-    function submitWish(string calldata wish) external duringSales {
+    function submitWish(string calldata wish) external outsideClaim duringSales {
         if (hasWish[msg.sender]) revert AlreadyEntered();
         if (bytes(wish).length == 0) revert EmptyWish();
         if (bytes(wish).length > MAX_WISH_BYTES) revert WishTooLong();
@@ -266,15 +286,14 @@ contract ImdChristmasTree {
         return deadline + settlementWindow;
     }
 
-    /// @notice Fewer than ten candidates makes settlement impossible permanently.
-    /// Refunds then become available at the deadline regardless of failure rule.
+    /// @notice The selected RefundBuyers policy refunds at the deadline on entry
+    /// shortfall, or at settlementEnd if at least ten entries exist and settlement failed.
     function refundsAvailable() public view returns (bool) {
         if (!launched || outcome == Outcome.Settled || block.timestamp < deadline) return false;
-        return outcome == Outcome.Refunding || wishes.length < 10
-            || (failureRule == FailureRule.RefundBuyers && block.timestamp >= settlementEnd());
+        return wishes.length < 10 || block.timestamp >= settlementEnd();
     }
 
-    function settle(uint256[10] calldata wishIds) external {
+    function settle(uint256[10] calldata wishIds) external outsideClaim {
         if (msg.sender != judge) revert Unauthorized();
         if (!launched || block.timestamp < deadline || outcome != Outcome.Pending || refundsAvailable()) {
             revert SettlementUnavailable();
@@ -301,7 +320,7 @@ contract ImdChristmasTree {
     }
 
     /// @notice Move the caller's original gift contributions into their pull balance.
-    function refund() external {
+    function refund() external outsideClaim {
         if (!refundsAvailable()) revert RefundUnavailable();
         uint256 amount = treasuryContribution[msg.sender];
         if (amount == 0) revert NothingToClaim();
@@ -315,13 +334,15 @@ contract ImdChristmasTree {
         emit RefundCredited(msg.sender, amount);
     }
 
-    function claim() external nonReentrant {
+    function claim() external outsideClaim {
         uint256 amount = claimable[msg.sender];
         if (amount == 0) revert NothingToClaim();
         claimable[msg.sender] = 0;
         totalClaimable -= amount;
         emit Claimed(msg.sender, amount);
+        payingClaim = true;
         (bool success,) = payable(msg.sender).call{value: amount}("");
+        payingClaim = false;
         if (!success) revert TransferFailed();
     }
 
